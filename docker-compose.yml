@@ -8,6 +8,8 @@ services:
     environment:
       # Ticket/object state AND the simulated target live in this SQLite file.
       RESTORE_DB_PATH: /data/restore.db
+      # Per-ticket bound on create requests outstanding at the simulated target.
+      RESTORE_MAX_IN_FLIGHT: "3"
     volumes:
       - restore-data:/data
     restart: unless-stopped

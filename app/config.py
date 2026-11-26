@@ -12,6 +12,12 @@ PROVENANCE_JOB = "restore.example.io/job-id"
 PROVENANCE_KEY = "restore.example.io/object-key"
 PROVENANCE_SOURCE_UID = "restore.example.io/source-uid"
 
+# Per-ticket concurrency limit: at most this many create requests may be
+# outstanding against the simulated target at the same time. Independent
+# branches fill free slots even while another branch is still waiting on its
+# create receipt.
+MAX_IN_FLIGHT_CREATES = max(1, int(os.environ.get("RESTORE_MAX_IN_FLIGHT", "3")))
+
 # Object statuses
 ST_PENDING = "pending"
 ST_WAITING_OWNER = "waiting_owner"

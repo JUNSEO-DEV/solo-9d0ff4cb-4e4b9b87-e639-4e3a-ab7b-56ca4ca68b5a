@@ -5,10 +5,17 @@ mints a brand-new UID for every successful create, and can be told to lose
 the create *receipt* after the object has already been persisted. That models
 a response/network failure where the client cannot know whether the create
 landed.
+
+Per-object create latency is configurable (``delay_rules``) so restore tickets
+can be observed making progress while several creates are in flight. The
+simulator also tracks how many create requests are outstanding at any moment,
+which lets tests assert the per-ticket in-flight bound.
 """
 from __future__ import annotations
 
 import json
+import sqlite3
+import threading
 import time
 from typing import Any
 
@@ -39,6 +46,12 @@ class ReceiptLost(TargetError):
 class SimulatedTarget:
     def __init__(self, store: Store):
         self.store = store
+        # Test/diagnostics instrumentation: counts of create calls currently
+        # being served (including their simulated latency) and the high-water
+        # mark observed for this target.
+        self._inflight_lock = threading.Lock()
+        self.inflight_creates = 0
+        self.max_inflight_seen = 0
 
     # ---- reads ----
 
@@ -56,6 +69,13 @@ class SimulatedTarget:
         row["manifest"] = json.loads(row["manifest"])
         return row
 
+    def inflight_stats(self) -> dict[str, int]:
+        with self._inflight_lock:
+            return {
+                "inflight_creates": self.inflight_creates,
+                "max_inflight_seen": self.max_inflight_seen,
+            }
+
     # ---- writes ----
 
     def create(
@@ -70,46 +90,70 @@ class SimulatedTarget:
         namespace = manifest["metadata"].get("namespace", "default")
         api_version = manifest.get("apiVersion", "v1")
 
-        existing = self.store.target_get(kind, namespace, name)
-        if existing is not None:
-            decorated = self._decorate(existing)
-            raise TargetConflict(
-                f"{kind}/{name} already exists in namespace {namespace}",
-                decorated,
-            )
+        with self._inflight_lock:
+            self.inflight_creates += 1
+            self.max_inflight_seen = max(self.max_inflight_seen, self.inflight_creates)
+        try:
+            # Simulated target-side latency. The request occupies its in-flight
+            # slot while sleeping, which is exactly what makes bounded
+            # parallelism observable: a slow object no longer blocks
+            # independent branches from using the remaining slots.
+            delay = self.store.get_delay(job_id, fault_key) if job_id and fault_key else 0.0
+            if delay > 0:
+                time.sleep(delay)
 
-        uid = new_uid()
-        resource_version = str(int(time.time() * 1_000_000))
-        stored_manifest = json.loads(json.dumps(manifest, ensure_ascii=False))
-        meta = stored_manifest.setdefault("metadata", {})
-        meta["uid"] = uid
-        meta["resourceVersion"] = resource_version
-        meta["creationTimestamp"] = utcnow_iso()
+            existing = self.store.target_get(kind, namespace, name)
+            if existing is not None:
+                decorated = self._decorate(existing)
+                raise TargetConflict(
+                    f"{kind}/{name} already exists in namespace {namespace}",
+                    decorated,
+                )
 
-        annotations = meta.get("annotations") or {}
-        record = {
-            "kind": kind,
-            "namespace": namespace,
-            "name": name,
-            "api_version": api_version,
-            "uid": uid,
-            "resource_version": resource_version,
-            "manifest": stored_manifest,
-            "provenance_job": annotations.get("restore.example.io/job-id"),
-            "provenance_key": annotations.get("restore.example.io/object-key"),
-        }
-        # Persist first: from this moment the object exists at the target.
-        self.store.target_insert(record)
+            uid = new_uid()
+            resource_version = str(int(time.time() * 1_000_000))
+            stored_manifest = json.loads(json.dumps(manifest, ensure_ascii=False))
+            meta = stored_manifest.setdefault("metadata", {})
+            meta["uid"] = uid
+            meta["resourceVersion"] = resource_version
+            meta["creationTimestamp"] = utcnow_iso()
 
-        # Fault injection: lose the receipt *after* a successful commit.
-        if job_id and fault_key and self.store.consume_fault(job_id, fault_key):
-            raise ReceiptLost(
-                f"connection to target reset after creating {kind}/{name}; "
-                "receipt was lost"
-            )
+            annotations = meta.get("annotations") or {}
+            record = {
+                "kind": kind,
+                "namespace": namespace,
+                "name": name,
+                "api_version": api_version,
+                "uid": uid,
+                "resource_version": resource_version,
+                "manifest": stored_manifest,
+                "provenance_job": annotations.get("restore.example.io/job-id"),
+                "provenance_key": annotations.get("restore.example.io/object-key"),
+            }
+            # Persist first: from this moment the object exists at the target.
+            # Parallel creates racing on the same (kind, namespace, name) lose
+            # at the UNIQUE/PRIMARY KEY constraint instead of corrupting store.
+            try:
+                self.store.target_insert(record)
+            except sqlite3.IntegrityError:
+                winner = self.get(kind, namespace, name) or {}
+                raise TargetConflict(
+                    f"{kind}/{name} already exists in namespace {namespace}",
+                    winner,
+                ) from None
 
-        row = self.store.target_get(kind, namespace, name)
-        return self._decorate(row)  # type: ignore[arg-type]
+            # Fault injection: lose the receipt *after* a successful commit.
+            if job_id and fault_key and self.store.consume_fault(job_id, fault_key):
+                raise ReceiptLost(
+                    f"connection to target reset after creating {kind}/{name}; "
+                    "receipt was lost"
+                )
+
+            row = self.store.target_get(kind, namespace, name)
+            return self._decorate(row)  # type: ignore[arg-type]
+        finally:
+            with self._inflight_lock:
+                self.inflight_creates -= 1
 
     def plant_foreign(self, manifest: dict[str, Any]) -> dict[str, Any]:
         """Insert an object that did **not** come from a restore ticket.
@@ -147,5 +191,11 @@ class SimulatedTarget:
             "provenance_job": annotations.get("restore.example.io/job-id"),
             "provenance_key": annotations.get("restore.example.io/object-key"),
         }
-        self.store.target_insert(record)
+        try:
+            self.store.target_insert(record)
+        except sqlite3.IntegrityError:
+            raise TargetConflict(
+                f"{kind}/{name} already exists in namespace {namespace}",
+                self.get(kind, namespace, name) or {},
+            ) from None
         return self.get(kind, namespace, name)  # type: ignore[return-value]

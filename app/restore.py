@@ -10,12 +10,24 @@ Correctness invariants implemented here:
 * a foreign same-kind/same-name object marks that node ``conflict`` and the
   whole descendant subtree ``skipped_conflict``, while unrelated branches
   keep restoring.
+
+Parallelism model
+-----------------
+A ticket runs a bounded-pool scheduler (default max 3 create requests in
+flight, see ``config.MAX_IN_FLIGHT_CREATES``). The scheduler repeatedly scans
+the owner DAG and dispatches every object that is currently runnable until the
+slots are full. Roots and objects whose owner is already confirmed are
+runnable even while another branch is still waiting on a receipt; children of
+an unconfirmed owner stay ``waiting_owner`` and are picked up in a later scan
+once the owner UID is known. A ticket is only summarized after this pass has
+worked through every branch that could make progress.
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import threading
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from typing import Any
 
@@ -26,6 +38,7 @@ from .config import (
     JOB_COMPLETED_CONFLICTS,
     JOB_INCOMPLETE,
     JOB_RUNNING,
+    MAX_IN_FLIGHT_CREATES,
     ST_ADOPTED,
     ST_CONFLICT,
     ST_CREATED,
@@ -266,9 +279,10 @@ def request_hash(
     namespace: str | None,
     objects: list[dict[str, Any]],
     faults: list[dict[str, Any]],
+    delays: list[dict[str, Any]] | None = None,
 ) -> str:
     payload = json.dumps(
-        {"namespace": namespace, "objects": objects, "faults": faults},
+        {"namespace": namespace, "objects": objects, "faults": faults, "delays": delays or []},
         sort_keys=True,
         ensure_ascii=False,
         separators=(",", ":"),
@@ -277,11 +291,17 @@ def request_hash(
 
 
 # --------------------------------------------------------------------------- #
-# Execution
+# Execution: bounded-parallel scheduler
 # --------------------------------------------------------------------------- #
 
 _locks_guard = threading.Lock()
 _job_locks: dict[str, threading.Lock] = {}
+
+# Object keys whose create call is currently outstanding, keyed by ticket.
+# Drives the live ``in_flight`` view and makes sure the same record is never
+# dispatched twice within a pass.
+_inflight_guard = threading.Lock()
+_inflight: dict[str, set[str]] = {}
 
 
 def _job_lock(job_id: str) -> threading.Lock:
@@ -293,14 +313,23 @@ def _job_lock(job_id: str) -> threading.Lock:
         return lock
 
 
+def inflight_keys(job_id: str) -> set[str]:
+    with _inflight_guard:
+        return set(_inflight.get(job_id, ()))
+
+
 def try_run_job(store: Store, target: SimulatedTarget, job_id: str) -> bool:
     """Run one reconciliation pass. Returns False if the job is already running."""
     lock = _job_lock(job_id)
     if not lock.acquire(blocking=False):
         return False
     try:
+        with _inflight_guard:
+            _inflight.setdefault(job_id, set())
         _run_job(store, target, job_id)
     finally:
+        with _inflight_guard:
+            _inflight.pop(job_id, None)
         lock.release()
     return True
 
@@ -312,20 +341,146 @@ def _run_job(store: Store, target: SimulatedTarget, job_id: str) -> None:
     store.set_job_status(job_id, JOB_RUNNING)
 
     records = store.list_objects(job_id)
-    states = {r.object_key: r for r in records}
+    order = topological_order(records)
+    by_key = {r.object_key: r for r in records}
 
-    for key in topological_order(records):
-        rec = states[key]
-        try:
-            _process_one(store, target, job_id, rec, states)
-        except Exception as exc:  # defensive: one bad object never kills the pass
+    def dispatchable(rec: ObjectRecord) -> bool:
+        """Whether this record should be reconciled this pass.
+
+        Every record is a candidate (the original sequential pass also
+        re-verified confirmed objects and re-checked conflicts on retry); the
+        in-flight and per-pass ``attempted`` guards plus the owner gate decide
+        whether it actually gets a create call. Terminal statuses are
+        re-dispatched only to be re-verified, never re-created while the
+        target object still exists.
+        """
+        return True
+
+    def apply_owner_gate(rec: ObjectRecord, states: dict[str, ObjectRecord]) -> str | None:
+        """Evaluate the owner gate without dispatching a create.
+
+        Returns the blocking status written (``conflict``/``waiting_owner``)
+        or None when the object is runnable right now.
+        """
+        owner = states.get(rec.owner_key) if rec.owner_key else None
+        if owner is None:
+            return None
+        if owner.status in CONFLICT_BAD_STATUSES:
             _set_state(
                 rec,
                 store,
-                status=ST_ERROR,
-                message=f"internal restore error: {type(exc).__name__}: {exc}",
+                status=ST_SKIPPED_CONFLICT,
+                target_uid=None,
+                message=(
+                    f"skipped because owner {owner.object_key} is "
+                    f"{owner.status}: {owner.message or 'foreign conflict'}"
+                ),
             )
+            return ST_SKIPPED_CONFLICT
+        if owner.status not in CONFIRMED_STATUSES:
+            _set_state(
+                rec,
+                store,
+                status=ST_WAITING_OWNER,
+                message=(
+                    f"waiting for confirmed target UID of owner "
+                    f"{owner.object_key} (currently {owner.status})"
+                ),
+            )
+            return ST_WAITING_OWNER
+        return None
 
+    pool = ThreadPoolExecutor(
+        max_workers=MAX_IN_FLIGHT_CREATES,
+        thread_name_prefix=f"restore-{job_id}",
+    )
+    futures: dict[Any, str] = {}
+    # Each object is reconciled at most once per pass. In particular a lost
+    # receipt must NOT be retried within the same pass: the ticket ends
+    # incomplete and the original ticket is retried explicitly, at which point
+    # a fresh pass reclaims the committed object by provenance.
+    attempted: set[str] = set()
+
+    def mark_inflight(key: str, active: bool) -> None:
+        with _inflight_guard:
+            bucket = _inflight.setdefault(job_id, set())
+            if active:
+                bucket.add(key)
+            else:
+                bucket.discard(key)
+
+    try:
+        # Re-scan the DAG until no branch can make any further progress this
+        # pass. Every scan dispatches as many currently-runnable objects as
+        # free slots allow, so independent branches never wait behind a slow
+        # or receipt-lost branch.
+        while True:
+            states = {r.object_key: r for r in store.list_objects(job_id)}
+            inflight = inflight_keys(job_id)
+            free_slots = MAX_IN_FLIGHT_CREATES - len(inflight)
+
+            for key in order:
+                if free_slots <= 0:
+                    break
+                rec = states[key]
+                if key in inflight or key in attempted or not dispatchable(rec):
+                    continue
+                blocking = apply_owner_gate(rec, states)
+                if blocking is not None:
+                    # Gate writes (waiting_owner / skipped_conflict) are
+                    # bookkeeping, not create attempts; they stay re-evaluable
+                    # later in this same pass if the owner gets confirmed.
+                    continue
+
+                # Snapshot the owner record: once confirmed its UID never
+                # changes, so the worker can safely build the manifest with it.
+                owner = states.get(rec.owner_key) if rec.owner_key else None
+                attempted.add(key)
+                mark_inflight(key, True)
+                fut = pool.submit(
+                    _process_one,
+                    store,
+                    target,
+                    job_id,
+                    rec,
+                    owner,
+                    lambda done_key=key: mark_inflight(done_key, False),
+                )
+                futures[fut] = key
+                free_slots -= 1
+
+            if not futures:
+                # Nothing in flight and nothing newly dispatched: every
+                # branch is either confirmed, conflicted or blocked on an
+                # owner that cannot be confirmed within this pass.
+                break
+
+            done, _ = wait(tuple(futures), return_when=FIRST_COMPLETED)
+            for fut in done:
+                key = futures.pop(fut, None)
+                exc = fut.exception()
+                if exc is not None and key is not None:
+                    # Defensive: _process_one swallows expected failures, so
+                    # this only covers truly unexpected worker errors.
+                    rec = by_key.get(key)
+                    if rec is not None:
+                        _set_state(
+                            rec,
+                            store,
+                            status=ST_ERROR,
+                            message=(
+                                "internal restore error: "
+                                f"{type(exc).__name__}: {exc}"
+                            ),
+                        )
+                    mark_inflight(key, False)
+    finally:
+        pool.shutdown(wait=True)
+
+    _summarize_job(store, job_id)
+
+
+def _summarize_job(store: Store, job_id: str) -> None:
     final_records = store.list_objects(job_id)
     counts: dict[str, int] = {}
     for r in final_records:
@@ -350,7 +505,7 @@ def _run_job(store: Store, target: SimulatedTarget, job_id: str) -> None:
         )
     elif conflicts:
         status = JOB_COMPLETED_CONFLICTS
-        message = f"{counts.get(ST_CONFLICT, 0)} conflict(s); " f"{conflicts} node(s) skipped in total"
+        message = f"{counts.get(ST_CONFLICT, 0)} conflict(s); {conflicts} node(s) skipped in total"
     else:
         status = JOB_COMPLETED
         message = f"all {len(final_records)} object(s) restored and confirmed"
@@ -393,36 +548,31 @@ def _process_one(
     target: SimulatedTarget,
     job_id: str,
     rec: ObjectRecord,
-    states: dict[str, ObjectRecord],
+    owner: ObjectRecord | None,
+    on_done: Any,
 ) -> None:
-    # 1) Owner gate ----------------------------------------------------------
-    owner = states.get(rec.owner_key) if rec.owner_key else None
-    if owner is not None:
-        if owner.status in CONFLICT_BAD_STATUSES:
-            _set_state(
-                rec,
-                store,
-                status=ST_SKIPPED_CONFLICT,
-                target_uid=None,
-                message=(
-                    f"skipped because owner {owner.object_key} is "
-                    f"{owner.status}: {owner.message or 'foreign conflict'}"
-                ),
-            )
-            return
-        if owner.status not in CONFIRMED_STATUSES:
-            _set_state(
-                rec,
-                store,
-                status=ST_WAITING_OWNER,
-                message=(
-                    f"waiting for confirmed target UID of owner "
-                    f"{owner.object_key} (currently {owner.status})"
-                ),
-            )
-            return
+    """Reconcile/create one object. Runs on a scheduler worker thread.
 
-    # 2) Reconcile: maybe the object already exists at the target -----------
+    The owner gate is evaluated by the coordinator before dispatch; ``owner``
+    is the (already confirmed, when present) owner record snapshot used to
+    rewrite ownerReferences. ``on_done`` always releases the in-flight slot,
+    even when this worker raises unexpectedly.
+    """
+    try:
+        _process_one_inner(store, target, job_id, rec, owner)
+    finally:
+        if callable(on_done):
+            on_done()
+
+
+def _process_one_inner(
+    store: Store,
+    target: SimulatedTarget,
+    job_id: str,
+    rec: ObjectRecord,
+    owner: ObjectRecord | None,
+) -> None:
+    # 1) Reconcile: maybe the object already exists at the target -----------
     existing = target.get(rec.kind, rec.namespace, rec.name)
     if existing is not None:
         if _provenance_is_ours(existing, job_id, rec.object_key):
@@ -465,7 +615,7 @@ def _process_one(
         )
         return
 
-    # 3) Create at the target -----------------------------------------------
+    # 2) Create at the target -----------------------------------------------
     if rec.status in CONFIRMED_STATUSES and rec.target_uid:
         # Our recorded object vanished from the target (e.g. target reset).
         # Fall through and recreate it.

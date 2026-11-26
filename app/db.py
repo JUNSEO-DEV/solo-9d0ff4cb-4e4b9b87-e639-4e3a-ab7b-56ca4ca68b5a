@@ -70,6 +70,13 @@ CREATE TABLE IF NOT EXISTS fault_rules (
     hit_count  INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (job_id, match_key)
 );
+
+CREATE TABLE IF NOT EXISTS delay_rules (
+    job_id        TEXT NOT NULL,
+    match_key     TEXT NOT NULL,
+    delay_seconds REAL NOT NULL,
+    PRIMARY KEY (job_id, match_key)
+);
 """
 
 
@@ -342,6 +349,29 @@ class Store:
             )
             self._conn.commit()
             return True
+
+    # ---------------- delay rules ----------------
+
+    def add_delay_rule(self, job_id: str, match_key: str, delay_seconds: float) -> None:
+        with self._lock:
+            self._conn.execute(
+                """INSERT INTO delay_rules(job_id, match_key, delay_seconds)
+                   VALUES (?,?,?)
+                   ON CONFLICT(job_id, match_key)
+                   DO UPDATE SET delay_seconds=excluded.delay_seconds""",
+                (job_id, match_key, float(delay_seconds)),
+            )
+            self._conn.commit()
+
+    def get_delay(self, job_id: str, match_key: str) -> float:
+        """Configured simulated target create latency for one object, if any."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT delay_seconds FROM delay_rules "
+                "WHERE job_id=? AND match_key=?",
+                (job_id, match_key),
+            ).fetchone()
+        return float(row["delay_seconds"]) if row is not None else 0.0
 
     # ---------------- simulated target ----------------
 

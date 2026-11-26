@@ -1,0 +1,36 @@
+{
+  "job_id": "restore-parallel-0001",
+  "namespace": "shop",
+  "delays": [
+    { "object_key": "Deployment/slow", "delay_seconds": 2 },
+    { "object_key": "ConfigMap/fast-a", "delay_seconds": 0.5 },
+    { "object_key": "ConfigMap/fast-b", "delay_seconds": 0.5 },
+    { "object_key": "ConfigMap/fast-c", "delay_seconds": 0.5 }
+  ],
+  "objects": [
+    {
+      "apiVersion": "apps/v1",
+      "kind": "Deployment",
+      "metadata": { "name": "slow", "namespace": "shop", "uid": "src-uid-slow" },
+      "spec": { "replicas": 1 }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "ConfigMap",
+      "metadata": { "name": "fast-a", "namespace": "shop", "uid": "src-uid-a" },
+      "data": { "a": "1" }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "ConfigMap",
+      "metadata": { "name": "fast-b", "namespace": "shop", "uid": "src-uid-b" },
+      "data": { "b": "2" }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "ConfigMap",
+      "metadata": { "name": "fast-c", "namespace": "shop", "uid": "src-uid-c" },
+      "data": { "c": "3" }
+    }
+  ]
+}

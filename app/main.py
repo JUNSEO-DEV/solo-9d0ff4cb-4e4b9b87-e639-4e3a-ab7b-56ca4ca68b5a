@@ -117,6 +117,7 @@ def create_app(db_path: str | None = None, *, resume_stale: bool = True) -> Fast
                 namespace=payload.namespace,
                 objects=payload.objects,
                 faults=[f.model_dump(exclude_none=True) for f in payload.faults],
+                delays=[d.model_dump(exclude_none=True) for d in payload.delays],
                 auto_run=payload.auto_run,
             )
         except JobValidationError as exc:
@@ -178,7 +179,13 @@ def create_app(db_path: str | None = None, *, resume_stale: bool = True) -> Fast
         except Exception:
             raise HTTPException(status_code=400, detail={"message": "request body must be JSON"})
 
-        kwargs: dict[str, Any] = {"faults": [], "auto_run": True, "job_id": None, "namespace": None}
+        kwargs: dict[str, Any] = {
+            "faults": [],
+            "delays": [],
+            "auto_run": True,
+            "job_id": None,
+            "namespace": None,
+        }
         if isinstance(body, list):
             kwargs["objects"] = body
         elif isinstance(body, dict):
@@ -187,6 +194,7 @@ def create_app(db_path: str | None = None, *, resume_stale: bool = True) -> Fast
                 kwargs["job_id"] = body.get("job_id")
                 kwargs["namespace"] = body.get("namespace")
                 kwargs["faults"] = body.get("faults") or []
+                kwargs["delays"] = body.get("delays") or []
                 kwargs["auto_run"] = body.get("auto_run", True)
             elif body.get("kind") == "List" and isinstance(body.get("items"), list):
                 kwargs["objects"] = body["items"]
@@ -251,6 +259,15 @@ def create_app(db_path: str | None = None, *, resume_stale: bool = True) -> Fast
         except TargetConflict as exc:
             raise HTTPException(status_code=409, detail={"message": str(exc)})
         return planted
+
+    @app.get(
+        "/api/target/inflight",
+        tags=["simulated-target"],
+        summary="Live in-flight create statistics for the simulated target",
+    )
+    def target_inflight_stats() -> dict[str, Any]:
+        target: SimulatedTarget = app.state.target
+        return target.inflight_stats()
 
     return app
 

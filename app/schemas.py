@@ -34,6 +34,34 @@ class FaultRuleIn(BaseModel):
         raise ValueError("fault needs object_key or kind+name")
 
 
+class DelayRuleIn(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    object_key: str | None = Field(
+        default=None,
+        description="Target object in `Kind/name` form (same namespace).",
+        examples=["ConfigMap/shop-config"],
+    )
+    kind: str | None = Field(default=None, description="Optional with `name`.")
+    name: str | None = None
+    delay_seconds: float = Field(
+        ge=0,
+        le=120,
+        description=(
+            "Simulated target create latency for this object. Slow creates "
+            "hold one of the ticket's in-flight slots; independent branches "
+            "use the remaining slots instead of queuing behind them."
+        ),
+    )
+
+    def resolved_key(self) -> str:
+        if self.object_key:
+            return self.object_key
+        if self.kind and self.name:
+            return f"{self.kind}/{self.name}"
+        raise ValueError("delay needs object_key or kind+name")
+
+
 SHOP_EXAMPLE: dict[str, Any] = {
     "job_id": "restore-demo-0001",
     "namespace": "shop",
@@ -173,6 +201,45 @@ HAPPY_EXAMPLE: dict[str, Any] = {
     "job_id": "restore-happy-0001",
 }
 
+PARALLEL_DELAY_EXAMPLE: dict[str, Any] = {
+    "job_id": "restore-parallel-0001",
+    "namespace": "shop",
+    # Per-object simulated target latency. The slow root keeps one of the
+    # three in-flight slots busy; the other independent roots start at once.
+    "delays": [
+        {"object_key": "Deployment/slow", "delay_seconds": 2},
+        {"object_key": "ConfigMap/fast-a", "delay_seconds": 0.5},
+        {"object_key": "ConfigMap/fast-b", "delay_seconds": 0.5},
+        {"object_key": "ConfigMap/fast-c", "delay_seconds": 0.5},
+    ],
+    "objects": [
+        {
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {"name": "slow", "namespace": "shop", "uid": "src-uid-slow"},
+            "spec": {"replicas": 1},
+        },
+        {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "fast-a", "namespace": "shop", "uid": "src-uid-a"},
+            "data": {"a": "1"},
+        },
+        {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "fast-b", "namespace": "shop", "uid": "src-uid-b"},
+            "data": {"b": "2"},
+        },
+        {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "fast-c", "namespace": "shop", "uid": "src-uid-c"},
+            "data": {"c": "3"},
+        },
+    ],
+}
+
 # Rendered as named examples in Swagger UI's request-body dropdown.
 JOB_CREATE_OPENAPI_EXTRA: dict[str, Any] = {
     "requestBody": {
@@ -199,6 +266,17 @@ JOB_CREATE_OPENAPI_EXTRA: dict[str, Any] = {
                     "happy-path": {
                         "summary": "Shop backup without fault injection",
                         "value": HAPPY_EXAMPLE,
+                    },
+                    "parallel-delay-demo": {
+                        "summary": "Bounded parallelism with per-object target delays",
+                        "description": (
+                            "Four independent roots; the 2s slow Deployment "
+                            "holds one slot while the three fast ConfigMaps use "
+                            "the others. Poll GET /api/restore-jobs/"
+                            "restore-parallel-0001 while it runs to see live "
+                            "in-flight progress (max 3 outstanding creates)."
+                        ),
+                        "value": PARALLEL_DELAY_EXAMPLE,
                     },
                 }
             }
@@ -229,6 +307,13 @@ class RestoreJobCreate(BaseModel):
         default_factory=list,
         description="Fault injection rules for the local simulated target.",
     )
+    delays: list[DelayRuleIn] = Field(
+        default_factory=list,
+        description=(
+            "Per-object simulated target create latency in seconds, used to "
+            "observe the bounded-parallel scheduler (max 3 in-flight creates)."
+        ),
+    )
     auto_run: bool = Field(
         default=True,
         description="Run a restore pass immediately. Set false to only open the ticket.",
@@ -253,6 +338,14 @@ class ObjectStatusOut(BaseModel):
     target_uid: str | None = Field(description="New UID confirmed in the target, when available.")
     message: str | None
     attempts: int
+    in_flight: bool = Field(
+        default=False,
+        description="True while this object's create request is outstanding at the target.",
+    )
+    configured_delay_seconds: float = Field(
+        default=0.0,
+        description="Simulated target create latency configured for this object.",
+    )
     updated_at: str
 
 
@@ -266,6 +359,12 @@ class JobOut(BaseModel):
     message: str | None
     created_at: str
     updated_at: str
+    max_in_flight_creates: int = Field(
+        description="Per-ticket bound on create requests outstanding at once."
+    )
+    inflight_creates: int = Field(
+        description="Create requests currently outstanding for this ticket."
+    )
     counts: dict[str, int]
     objects: list[ObjectStatusOut]
 

@@ -30,7 +30,12 @@ import httpx
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from app.schemas import COLLISION_JOB_EXAMPLE, FOREIGN_OBJECT_EXAMPLE, SHOP_EXAMPLE  # noqa: E402
+from app.schemas import (  # noqa: E402
+    COLLISION_JOB_EXAMPLE,
+    FOREIGN_OBJECT_EXAMPLE,
+    PARALLEL_DELAY_EXAMPLE,
+    SHOP_EXAMPLE,
+)
 from tests.factories import dep_rs_pod, status_map  # noqa: E402
 
 PORT = int(os.environ.get("E2E_PORT", "8011"))
@@ -178,8 +183,55 @@ def phase_collision(client: httpx.Client) -> None:
     check(foreign["uid"] == "foreign-fixed-uid", "foreign object left untouched")
 
 
+def phase_parallel(client: httpx.Client) -> None:
+    print("\n=== Scenario C: bounded parallelism with per-object target delays ===")
+    # Submit on a worker thread so the main thread can poll live progress.
+    import threading
+
+    result: dict = {}
+
+    def submit() -> None:
+        result["resp"] = client.post("/api/restore-jobs", json=PARALLEL_DELAY_EXAMPLE, timeout=30)
+
+    t = threading.Thread(target=submit)
+    t.start()
+
+    observed = 0
+    saw_running = False
+    deadline = time.time() + 15
+    while time.time() < deadline and t.is_alive():
+        poll = client.get("/api/restore-jobs/restore-parallel-0001")
+        if poll.status_code != 200:
+            time.sleep(0.05)
+            continue
+        view = poll.json()
+        if view["status"] == "running":
+            saw_running = True
+            observed = max(observed, view["inflight_creates"])
+            check(view["inflight_creates"] <= 3, "never more than 3 creates in flight")
+        time.sleep(0.05)
+    t.join(timeout=20)
+
+    check(saw_running, "ticket was observed while still running")
+    check(observed == 3, f"all three in-flight slots were used (saw {observed})")
+    resp = result["resp"]
+    check(resp.status_code == 201, "parallel ticket -> 201")
+    body = resp.json()
+    check(body["status"] == "completed", f"parallel ticket completed (got {body['status']})")
+    check(body["max_in_flight_creates"] == 3, "view reports the per-ticket in-flight bound")
+    st = status_map(body)
+    for key in ("Deployment/slow", "ConfigMap/fast-a", "ConfigMap/fast-b", "ConfigMap/fast-c"):
+        check(st[key]["status"] == "created", f"{key} created in parallel run")
+        check(st[key]["configured_delay_seconds"] >= 0, f"{key} reports configured delay")
+
+    stats = client.get("/api/target/inflight").json()
+    check(stats["max_inflight_seen"] <= 3, "simulator high-water mark respects the cap")
+    check(stats["max_inflight_seen"] == 3, "simulator actually saw three concurrent creates")
+    check(stats["inflight_creates"] == 0, "no create remains in flight after completion")
+
+
 def phase_pending_tickets(client: httpx.Client) -> None:
-    print("\n=== Scenario C: tickets that must survive a restart ===")
+    print("\n=== Scenario D: tickets that must survive a restart ===")
     r = client.post(
         "/api/restore-jobs",
         json={
@@ -217,6 +269,7 @@ def main() -> int:
             check(docs.status_code == 200 and "swagger" in docs.text.lower(), "/docs serves Swagger UI")
             phase_lost_receipt(client)
             phase_collision(client)
+            phase_parallel(client)
             phase_pending_tickets(client)
 
         print("\n=== Stopping server #1 (simulating container restart) ===")
